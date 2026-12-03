@@ -69,6 +69,20 @@ function initialTheme() {
   return 'system'
 }
 
+function readInitialSession() {
+  const token = api.getStoredToken()
+  if (!token) return { status: 'required', user: null, message: '' }
+  if (api.isTokenExpired(token)) {
+    api.clearAuth()
+    return { status: 'required', user: null, message: 'Your session expired. Please sign in again.' }
+  }
+  const cachedUser = api.getStoredUser()
+  if (cachedUser?.user_id) {
+    return { status: 'authenticated', user: cachedUser, message: '' }
+  }
+  return { status: 'checking', user: null, message: '' }
+}
+
 function App() {
   const [themeMode, setThemeMode] = useState(initialTheme)
   const [systemDark, setSystemDark] = useState(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false)
@@ -99,12 +113,13 @@ function App() {
   const [bookmarkToast, setBookmarkToast] = useState(null)
   const [personalizedPapers, setPersonalizedPapers] = useState([])
   const [personalizedLoading, setPersonalizedLoading] = useState(false)
-  const [currentUser, setCurrentUser] = useState(null)
-  const [authStatus, setAuthStatus] = useState(() => api.getStoredToken() ? 'checking' : 'required')
-  const [authGateMessage, setAuthGateMessage] = useState('')
+  const [initialSession] = useState(readInitialSession)
+  const [currentUser, setCurrentUser] = useState(initialSession.user)
+  const [authStatus, setAuthStatus] = useState(initialSession.status)
+  const [authGateMessage, setAuthGateMessage] = useState(initialSession.message)
   const [authModalOpen, setAuthModalOpen] = useState(false)
   const [authModalMode, setAuthModalMode] = useState('login')
-  const activeUserId = useRef(null)
+  const activeUserId = useRef(initialSession.user?.user_id ?? null)
 
   const bookmarkIds = useMemo(() => new Set(bookmarks.map((item) => item.paper_id)), [bookmarks])
 
@@ -177,42 +192,73 @@ function App() {
 
   async function checkBackend() {
     setAuthGateMessage('')
-    if (api.getStoredToken()) setAuthStatus('checking')
-    try {
-      const response = await api.health()
-      setHealth(response)
-      setBackendAvailable(true)
-      const available = response.mongodb === 'available'
-      setActivityAvailable(available)
-      const token = api.getStoredToken()
-      if (!token) {
-        clearPrivateState()
-        setAuthStatus('required')
-        return
-      }
+    const token = api.getStoredToken()
+    if (!token || api.isTokenExpired(token)) {
+      const hadExpiredToken = Boolean(token)
+      if (hadExpiredToken) api.clearAuth()
+      clearPrivateState()
+      setAuthStatus('required')
+      if (hadExpiredToken) setAuthGateMessage('Your session expired. Please sign in again.')
       try {
-        const me = await api.me()
-        activeUserId.current = me.user_id
-        setCurrentUser(me)
-        setAuthStatus('authenticated')
-        if (available) await loadActivity()
+        const response = await api.health()
+        setHealth(response)
+        setBackendAvailable(true)
+        setActivityAvailable(response.mongodb === 'available')
       } catch (error) {
-        clearPrivateState()
-        setAuthStatus('required')
-        if (error instanceof ApiError && error.status === 401) {
-          api.clearAuth()
-          setAuthGateMessage('Your session expired. Please sign in again.')
-        } else {
-          setAuthGateMessage(error.message || 'Could not verify your account. Please retry.')
+        setBackendAvailable(false)
+        setHealth(null)
+        setActivityAvailable(false)
+        if (!hadExpiredToken) {
+          setAuthGateMessage(error.message || 'Could not connect to the account service.')
         }
       }
-    } catch (error) {
+      return
+    }
+
+    const hasAuthenticatedView = Boolean(activeUserId.current)
+    if (!hasAuthenticatedView) setAuthStatus('checking')
+
+    const [healthResult, meResult] = await Promise.allSettled([api.health(), api.me()])
+    if (api.getStoredToken() !== token) return
+
+    if (healthResult.status === 'fulfilled') {
+      const response = healthResult.value
+      setHealth(response)
+      setBackendAvailable(true)
+      setActivityAvailable(response.mongodb === 'available')
+    } else if (meResult.status === 'fulfilled') {
+      setBackendAvailable(true)
+    } else {
       setBackendAvailable(false)
       setHealth(null)
       setActivityAvailable(false)
+    }
+
+    if (meResult.status === 'fulfilled') {
+      const me = meResult.value
+      activeUserId.current = me.user_id
+      setCurrentUser(me)
+      api.setAuth(token, me)
+      setAuthStatus('authenticated')
+      if (healthResult.status === 'fulfilled' && healthResult.value.mongodb === 'available') {
+        loadActivity()
+      }
+      return
+    }
+
+    const error = meResult.reason
+    if (error instanceof ApiError && error.status === 401) {
+      api.clearAuth()
       clearPrivateState()
       setAuthStatus('required')
-      setAuthGateMessage(error.message || 'Could not connect to the account service.')
+      setAuthGateMessage('Your session expired. Please sign in again.')
+      return
+    }
+
+    if (!hasAuthenticatedView) {
+      clearPrivateState()
+      setAuthStatus('required')
+      setAuthGateMessage(error?.message || 'Could not verify your account. Please retry.')
     }
   }
 

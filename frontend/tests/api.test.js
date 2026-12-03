@@ -136,3 +136,17 @@ test('keeps the signed-in session usable when local storage is blocked', async (
   assert.equal(api.getStoredToken(), 'page-token')
   assert.equal(api.getStoredUser().user_id, 'user-1')
 })
+
+test('detects locally expired JWT tokens without rejecting valid or non-JWT tokens', async (t) => {
+  const { api } = await loadApi(t)
+  const makeJwt = (expSeconds) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+    const payload = Buffer.from(JSON.stringify({ user_id: 'u1', exp: expSeconds })).toString('base64url')
+    return `${header}.${payload}.sig`
+  }
+
+  assert.equal(api.isTokenExpired(null), true)
+  assert.equal(api.isTokenExpired(makeJwt(Math.floor(Date.now() / 1000) - 60)), true)
+  assert.equal(api.isTokenExpired(makeJwt(Math.floor(Date.now() / 1000) + 3600)), false)
+  assert.equal(api.isTokenExpired('non-jwt-test-token'), false)
+})
